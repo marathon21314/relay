@@ -145,13 +145,20 @@ public class AdbCableTests
     }
 
     /// <summary>The adb server's side of the requests Relay makes.</summary>
-    private sealed class FakeAdb : IDisposable
+    internal sealed class FakeAdb : IDisposable
     {
         private readonly TcpListener _listener;
         private readonly Queue<string> _phones;
 
         public ConcurrentDictionary<int, string> Forwards { get; } = new();
         public string? Refuse { get; init; }
+
+        /// <summary>What the phone's shell says to a command.</summary>
+        public Func<string, byte[]>? Shell { get; init; }
+
+        /// <summary>Told what adb's daemon on the phone is asked, which then restarts.</summary>
+        public Action<string>? Daemon { get; init; }
+
         public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
 
         public FakeAdb(string phones, int port = 0, string? then = null)
@@ -171,6 +178,21 @@ public class AdbCableTests
                     using var client = _listener.AcceptTcpClient();
                     var stream = client.GetStream();
                     var request = Read(stream, Convert.ToInt32(Read(stream, 4), 16));
+                    if (request == "host:transport:R58M123" && Shell is not null)
+                    {
+                        stream.Write("OKAY"u8);
+                        request = Read(stream, Convert.ToInt32(Read(stream, 4), 16));
+                        if (Daemon is not null && request.StartsWith("tcpip:"))
+                        {
+                            Daemon(request);
+                            Forwards.Clear(); // As adb does when the phone goes.
+                            stream.Write("OKAYrestarting in TCP mode"u8);
+                            continue;
+                        }
+                        Assert.StartsWith("exec:", request);
+                        stream.Write([.. "OKAY"u8, .. Shell(request["exec:".Length..])]);
+                        continue;
+                    }
                     stream.Write(Encoding.ASCII.GetBytes(Answer(request)));
                 }
             }

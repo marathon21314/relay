@@ -178,6 +178,12 @@ not complete:
 - Android's **"Block connections without VPN"** reads as on. That setting drops
   every non-tunnel packet by definition, LAN replies included, so this is not an
   inference — it is what the switch does.
+- Or the VPN **isolates the apps inside it**: Relay is inside a VPN app's tunnel (not
+  one of Android's own VPN types), the VPN takes the IPv4 default route and takes or
+  shuts off IPv6, it leaves nothing out, it refuses Relay a socket on any other
+  network (so it did not call `allowBypass`), and the platform is one that filters by
+  app. Android then drops what the PC sends before Relay sees it, as measured in
+  `docs/vpn-compat.md`. If any one of these cannot be read, this is not a ground.
 - Or a PC took a configuration and **no handshake came back** within the client's
   own timeout, which is direct evidence rather than a forecast.
 
@@ -208,7 +214,7 @@ later cause can be added without any client needing to change.
 
 A phone whose LAN side is carried by a helper the VPN does not capture
 ([ADR-0013](../docs/adr/0013-shizuku-lan-helper.md)) MUST NOT send `replies` for
-lockdown: its answers do reach the PC, and a listener that believed the field
+lockdown or isolation: its answers do reach the PC, and a listener that believed the field
 would refuse a pairing that works.
 
 This is a real conflict between two of Relay's own requirements rather than an
@@ -383,6 +389,24 @@ phone still answers only a v1 probe. They are separate messages that happen to
 share a field name; widening the wrong one would let a stranger's datagram
 through a door this one never opened.
 
+The same goes for the **port**. A phone that goes over to its helper, or comes back from it, says
+another `port` at the same `host`. At one `host` there is one phone with one tunnel, so a client MUST
+drop an earlier entry with that `host` and `code` when another `port` arrives.
+
+A phone MAY start sharing before its helper stands, so that its code can be shown at once. Until the
+helper has come or failed it MUST NOT send `blocked`, and its pairing port may not answer yet: a
+client SHOULD wait for that connection at least 9 seconds. It SHOULD also follow the phone **while it
+waits for the first handshake**, and not only afterwards: at the old port that handshake never comes.
+
+A phone MAY also send its beacon to single PCs that paired with it lately, from port 47654 and only
+on a network it is on now. To a PC it is a beacon like any other.
+
+### When the phone says that it is blocked in the middle of a session
+
+A client whose phone has stopped answering, and which hears `blocked: "replies"` from it for some
+seconds, SHOULD end the session and say why. It MUST NOT do so because of the beacon alone, which
+anybody on the network can send, and not while a kill switch is on.
+
 ## The pairing exchange
 
 Two digits select a phone. This is how the PC then gets a configuration it can
@@ -498,6 +522,9 @@ Rules:
 | `10.13.37.2`, `fd13:37::2` | the QR's peer, and any PC that did not send `addr` |
 | `10.13.37.3`–`.253`, `fd13:37::3`–`::fd` | one per computer that paired by code |
 
+A computer that asks again within a minute gets another address and key, and the one it
+was given before goes on working for a while. The first request may be one it gave up on.
+
 The phone drops a packet whose source is not the address of the peer that sent
 it. So a PC using a different address from the one its key was issued for has a
 tunnel that handshakes and then carries nothing. PCs up to 2.12 do not read
@@ -539,7 +566,7 @@ phone. Nothing crosses the LAN, so a VPN or lockdown on the phone does not stop 
 | TCP `51821` | the tunnel: each WireGuard datagram as a 2-byte big-endian length and then its bytes, both ways |
 
 - The phone serves loopback only while sharing is on, a cable is plugged in, USB
-  debugging is on, and the person has not turned the cable off in Advanced, or
+  debugging is on, and the person has not turned the cable off in Settings, or
   started this session with the "USB cable" button, which asks for it outright. At
   any other time it closes a loopback connection without a word.
 - The PC picks its own local ports and removes them when it is done.
@@ -548,11 +575,68 @@ phone. Nothing crosses the LAN, so a VPN or lockdown on the phone does not stop 
 - The PC MUST NOT follow beacons to a new address while it is on the cable. They are
   the same session on a path it left on purpose.
 - Two phones can be involved, one on the network and one on the cable. The PC tries
-  the cable by itself only if both give the same model name.
+  the cable by itself only if both give the same model name. The long typed code gives
+  no name, but it holds the phone's `host` and `port`, and the answer over the cable has
+  them too: the PC MUST drop an answer whose pair is not the code's
+  (`ERR_USB_OTHER_PHONE`). A tunnel whose keys the PC already has needs neither check,
+  because only the phone that gave them can complete the handshake.
 
 The PC tries the network first. It turns to the cable by itself when the beacon says
-`blocked`, when the phone announces itself but the pairing port does not answer, or
-when the tunnel gets no handshake.
+`blocked`, when the phone announces itself but the pairing port does not answer, when
+nothing answers at the long code's address, or when the tunnel gets no handshake.
+
+## Relay's own helper, started over the cable
+
+A cable can also be what lets the network work. When a VPN captures Relay, the PC has
+the phone start a helper that the VPN does not capture, and pairs over the network
+again ([ADR-0017](../docs/adr/0017-own-helper-over-the-cable.md)). Once per restart of
+the phone is enough.
+
+The PC runs these on the phone through the adb server, in this order, and stops at the
+first that does not go as written. The exact commands and answers are in
+[`test-vectors.json`](test-vectors.json) under `ownHelper`.
+
+1. `pm path io.relay.app`, and then the end of that APK is read. The PC MUST NOT go on
+   unless the APK has a v2 signature block, and every signature block in it (v2, v3,
+   v3.1) names Relay's release certificate as each signer's own.
+2. `dumpsys package io.relay.app` has to list the provider `io.relay.app.helper` as
+   Relay's. An older Relay has none, and another app could then answer in its place.
+3. `ask`, with the PC's name and, when the PC knows it, the address the phone announced.
+   Relay answers when the person has: up to a minute.
+4. `start`, only after the answer `start`. When that answer also has `keep=yes`, the PC first
+   has the phone's debugging listen on 5555 (`tcpip:5555`), unless `getprop` says that it
+   does. That restarts it and ends what it had started, so it comes before `start`, and the PC
+   waits for the phone to be back and makes its forwards again.
+5. `await`, which answers when the helper stands on the network, or after 15 s.
+
+| Answer | Means | The PC |
+|---|---|---|
+| `running <host> <port>` | The helper carries the network now. `port` is the tunnel's | pairs at `host`, port 47655 |
+| `start` | The person allows it, and it is not running | does step 4 |
+| `denied` | The person said no, now or before | uses the cable |
+| `no` | Not sharing, no VPN in the way, Android older than 10, another phone, no network, or nobody answered | uses the cable |
+
+Anything else, an older Relay included, means `no`.
+
+- The commands reach a provider that only the shell and the system may call. Relay MUST
+  check that the caller's UID is the shell's.
+- Relay MUST NOT answer `start` before the person has allowed it on the phone.
+- Relay MUST NOT say `keep=yes` unless the person has turned on "Keep the helper until the
+  phone restarts" and Relay holds the key that closes the port again
+  ([ADR-0020](../docs/adr/0020-keeping-the-helper.md)). The PC MUST NOT open it without that.
+- The PC still goes through the pairing exchange, and the phone still asks about it.
+- On the phone, `127.0.0.1:47656` belongs to the script that starts the helper. A
+  connection to it means "look now" and carries nothing.
+- `host` is untrusted like every other address. The PC tries it for a few seconds, and
+  uses the cable when nothing answers.
+
+## A browser on the pairing port
+
+A first line of the form `GET <path> HTTP/1.1` (or `HEAD`, or `HTTP/1.0`) is a browser that came
+for Relay for Windows ([ADR-0024](../docs/adr/0024-windows-installer-from-the-phone.md)). While the
+person offers it, the phone answers `/` with a page and `/Relay-Setup-x64.exe` with the installer,
+and anything else with 404. While they do not, it closes the connection and says nothing. No key,
+code or configuration is ever in such an answer.
 
 ## Approval
 

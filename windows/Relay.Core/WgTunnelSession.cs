@@ -133,6 +133,9 @@ public sealed class WgTunnelSession(WgTunnelSession.IProcessHost processHost)
     /// <summary>Exclusion: comma-separated CIDR prefixes permitted outside the tunnel.</summary>
     public const string ExcludeCidrsArgument = "-exclude-cidrs";
 
+    /// <summary>Refuse UDP inside the tunnel, except lookups.</summary>
+    public const string BlockUdpArgument = "-block-udp";
+
     /// <summary>With <see cref="HoldOnLossArgument"/>, persist WFP lockdown across crashes.</summary>
     public const string PersistKillSwitchArgument = "-persist-killswitch";
 
@@ -151,10 +154,22 @@ public sealed class WgTunnelSession(WgTunnelSession.IProcessHost processHost)
     public const string LeakProtectionFailedLine = "LEAK-PROTECTION-FAILED";
 
     /// <summary>
+    /// Printed by the client when Windows' filter service is off, so that it could not
+    /// look for an earlier kill switch. One that is stored there is back with the service.
+    /// </summary>
+    public const string LockdownUncheckedLine = "LOCKDOWN-UNCHECKED";
+
+    /// <summary>
     /// The helper's exit code when a kill switch may still be in Windows. Its
     /// other half is <c>exitFiltersLeft</c> in <c>wg/cmd/relaywg-client/main.go</c>.
     /// </summary>
     public const int FiltersLeftExitCode = 3;
+
+    /// <summary>
+    /// The helper's exit code when it failed or was cancelled, and removed what it had made.
+    /// Its other half is <c>exitCleanFailure</c> in <c>wg/cmd/relaywg-client/main.go</c>.
+    /// </summary>
+    public const int CleanFailureExitCode = 4;
 
     /// <summary>
     /// The kill switch (#165): the client keeps the tunnel, and with it the
@@ -163,11 +178,17 @@ public sealed class WgTunnelSession(WgTunnelSession.IProcessHost processHost)
     /// </summary>
     public const string HoldOnLossArgument = "-hold-on-loss";
 
-    /// <summary>Printed by a holding client when the phone stops answering. Must match the client.</summary>
+    /// <summary>Printed when the phone stops answering. Must match the client.</summary>
     public const string PeerLostLine = "PEER-LOST";
 
-    /// <summary>Printed by a holding client when the phone answers again. Must match the client.</summary>
+    /// <summary>Printed when the phone answers again. Must match the client.</summary>
     public const string PeerBackLine = "PEER-BACK";
+
+    /// <summary>Printed when the phone says that it has stopped sharing, just before the client ends.</summary>
+    public const string PeerStoppedLine = "PEER-STOPPED";
+
+    /// <summary>Printed when the phone's internet takes another way, and names have been forgotten for it.</summary>
+    public const string NetworkChangedLine = "NETWORK-CHANGED";
 
     /// <summary>Optional dual-stack IPv6 tunnel address (e.g. fd13:37::2/128).</summary>
     public const string Address6Argument = "-address6";
@@ -197,15 +218,20 @@ public sealed class WgTunnelSession(WgTunnelSession.IProcessHost processHost)
     public TunnelStatsSnapshot? LatestTunnelStats { get; private set; }
 
     /// <summary>
-    /// Raised with true when a holding tunnel's phone went quiet and false when
-    /// it came back. Only ever raised with the kill switch on: without it the
-    /// client exits instead, which <see cref="IsRunning"/> already says. Fires
-    /// on a worker thread.
+    /// Raised with true when the phone went quiet and false when it came back. Without
+    /// the kill switch the client exits when it stays away, which
+    /// <see cref="IsRunning"/> says. Fires on a worker thread.
     /// </summary>
     public event Action<bool>? PeerLostChanged;
 
-    /// <summary>True while a holding tunnel's phone is not answering.</summary>
+    /// <summary>True while the phone is not answering.</summary>
     public bool PeerLost { get; private set; }
+
+    /// <summary>True when the last tunnel ended because the phone stopped sharing.</summary>
+    public bool PhoneStopped { get; private set; }
+
+    /// <summary>The phone's internet takes another way. Raised on a worker thread.</summary>
+    public event Action? NetworkChanged;
 
     /// <summary>True when the last connection came up without leak protection.</summary>
     public bool LeakProtectionUnavailable { get; private set; }
@@ -214,13 +240,21 @@ public sealed class WgTunnelSession(WgTunnelSession.IProcessHost processHost)
     public static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(45);
 
     private IProcessHandle? _tunnel;
+
+    /// <summary>The tunnel while it waits for the phone's first answer. It can be led to another address already.</summary>
+    private volatile IProcessHandle? _waiting;
+
+    /// <summary>Windows has let the tunnel start, and what is still missing is the phone. Raised on a worker thread.</summary>
+    public event Action? WaitingForPhone;
     private bool _persistKillSwitchActive;
+    private bool _lockdownUnchecked;
 
     public bool IsRunning => _tunnel is { HasExited: false };
 
     /// <summary>
     /// True when the last tunnel to stop was already dead, had to be killed or said
-    /// it failed to, so it never undid what outlives it. See <see cref="PersistentLockdown"/>.
+    /// it failed to, so it never undid what outlives it, or when a tunnel that came up
+    /// could not look for that. See <see cref="PersistentLockdown"/>.
     /// </summary>
     public bool HelperDied { get; private set; }
 
@@ -231,6 +265,9 @@ public sealed class WgTunnelSession(WgTunnelSession.IProcessHost processHost)
     /// everything it changes goes away with it (unless persistent kill switch is
     /// explicitly enabled in <paramref name="exclusions"/>), so a failure at any
     /// point needs no registry rollback.
+    ///
+    /// This waits for the phone, for up to twenty seconds. <paramref name="cancel"/>
+    /// ends the wait: the client hears its pipe close and takes everything down.
     /// </summary>
     public Result Connect(
         WgParams wg,
@@ -239,10 +276,14 @@ public sealed class WgTunnelSession(WgTunnelSession.IProcessHost processHost)
         bool holdOnLoss = false,
         LeakExclusions? exclusions = null,
         string? wgTcpBridgeEndpoint = null,
-        bool emitStats = false)
+        bool emitStats = false,
+        CancellationToken cancel = default)
     {
         if (IsRunning) return Result.Fail("ERR_WG_ALREADY_RUNNING");
         HelperDied = false;
+        PhoneStopped = false;
+        _lockdownUnchecked = false;
+        if (cancel.IsCancellationRequested) return Result.Fail("ERR_WG_START_FAILED"); // no prompt for nothing
 
         string config;
         try
@@ -275,6 +316,7 @@ public sealed class WgTunnelSession(WgTunnelSession.IProcessHost processHost)
             return Result.Fail("ERR_WG_START_FAILED", ex);
         }
 
+        using var hangUp = cancel.Register(tunnel.CloseInput);
         try
         {
             foreach (var line in config.Split('\n', StringSplitOptions.RemoveEmptyEntries))
@@ -289,7 +331,18 @@ public sealed class WgTunnelSession(WgTunnelSession.IProcessHost processHost)
             return Result.Fail("ERR_WG_START_FAILED");
         }
 
-        var failure = WaitForReady(tunnel, out var unprotected);
+        string? failure;
+        bool unprotected;
+        _waiting = tunnel;
+        try
+        {
+            WaitingForPhone?.Invoke();
+            failure = WaitForReady(tunnel, out unprotected, cancel);
+        }
+        finally
+        {
+            _waiting = null;
+        }
         if (failure is not null)
         {
             Stop(tunnel, persistKillSwitch);
@@ -301,6 +354,14 @@ public sealed class WgTunnelSession(WgTunnelSession.IProcessHost processHost)
         LeakProtectionUnavailable = unprotected;
         PeerLost = false;
         LatestTunnelStats = null;
+        // A disconnect cancels and then looks for a running tunnel. With this look after
+        // the tunnel is set, one of the two always sees the other.
+        Interlocked.MemoryBarrier();
+        if (cancel.IsCancellationRequested)
+        {
+            Disconnect();
+            return Result.Fail("ERR_WG_START_FAILED");
+        }
         if (holdOnLoss || emitStats) WatchOutput(tunnel);
         return Result.Success;
     }
@@ -336,6 +397,14 @@ public sealed class WgTunnelSession(WgTunnelSession.IProcessHost processHost)
                     {
                         PeerLost = false;
                         PeerLostChanged?.Invoke(false);
+                    }
+                    else if (trimmed == PeerStoppedLine)
+                    {
+                        PhoneStopped = true;
+                    }
+                    else if (trimmed == NetworkChangedLine)
+                    {
+                        NetworkChanged?.Invoke();
                     }
                     else if (TryParseStats(trimmed, out var snapshot))
                     {
@@ -400,7 +469,7 @@ public sealed class WgTunnelSession(WgTunnelSession.IProcessHost processHost)
     /// </summary>
     public bool Roam(string host, int port)
     {
-        var tunnel = _tunnel;
+        var tunnel = _tunnel ?? _waiting;
         if (tunnel is null || tunnel.HasExited) return false;
 
         try
@@ -431,7 +500,9 @@ public sealed class WgTunnelSession(WgTunnelSession.IProcessHost processHost)
         HelperDied = tunnel is null;
         if (tunnel is null) return Result.Success;
 
-        return Stop(tunnel, sendDisconnect) ? Result.Success : Result.Fail("ERR_WG_STOP_FAILED");
+        var stopped = Stop(tunnel, sendDisconnect);
+        HelperDied |= _lockdownUnchecked;
+        return stopped ? Result.Success : Result.Fail("ERR_WG_STOP_FAILED");
     }
 
     /// <summary>
@@ -442,24 +513,23 @@ public sealed class WgTunnelSession(WgTunnelSession.IProcessHost processHost)
     {
         try
         {
-            HelperDied = tunnel.HasExited;
-            if (!HelperDied)
+            HelperDied = true; // until it says otherwise
+            var heard = true;
+            if (sendDisconnectCommand)
             {
-                if (sendDisconnectCommand)
-                {
-                    try { tunnel.WriteLine(DisconnectCommand); } catch { }
-                }
-                tunnel.CloseInput();
-                if (!tunnel.WaitForExit(TimeSpan.FromSeconds(10)))
-                {
-                    HelperDied = true;
-                    tunnel.Kill();
-                    if (!tunnel.WaitForExit(TimeSpan.FromSeconds(5))) return false;
-                }
-                else
-                {
-                    HelperDied = tunnel.ExitCode == FiltersLeftExitCode;
-                }
+                try { tunnel.WriteLine(DisconnectCommand); } catch { heard = false; }
+            }
+            tunnel.CloseInput();
+            if (tunnel.WaitForExit(TimeSpan.FromSeconds(10)))
+            {
+                // One that got as far as READY and never heard DISCONNECT leaves in good
+                // order, and leaves the persistent kill switch behind.
+                HelperDied = tunnel.ExitCode != CleanFailureExitCode && !(tunnel.ExitCode == 0 && heard);
+            }
+            else
+            {
+                tunnel.Kill();
+                if (!tunnel.WaitForExit(TimeSpan.FromSeconds(5))) return false;
             }
             return true;
         }
@@ -474,7 +544,7 @@ public sealed class WgTunnelSession(WgTunnelSession.IProcessHost processHost)
     }
 
     /// <summary>Null when the tunnel came up; otherwise the error code to surface.</summary>
-    private static string? WaitForReady(IProcessHandle tunnel, out bool unprotected)
+    private string? WaitForReady(IProcessHandle tunnel, out bool unprotected, CancellationToken cancel)
     {
         unprotected = false;
         var deadline = DateTimeOffset.UtcNow + ReadyTimeout;
@@ -482,7 +552,9 @@ public sealed class WgTunnelSession(WgTunnelSession.IProcessHost processHost)
         {
             // Null means the child's stdout ended: it exited without ever being
             // ready, which is what a refused adapter looks like from here.
-            var line = tunnel.ReadLine();
+            string? line;
+            try { line = tunnel.ReadLine(); }
+            catch (Exception) when (cancel.IsCancellationRequested) { line = null; } // closed under the read
             if (line is null) return unprotected ? "ERR_WG_LEAK_PROTECTION" : "ERR_WG_START_FAILED";
             var trimmed = line.Trim();
             if (trimmed == LeakProtectionFailedLine)
@@ -490,7 +562,16 @@ public sealed class WgTunnelSession(WgTunnelSession.IProcessHost processHost)
                 unprotected = true;
                 continue;
             }
-            if (trimmed == ReadyLine) return null;
+            if (trimmed == LockdownUncheckedLine)
+            {
+                _lockdownUnchecked = true;
+                continue;
+            }
+            if (trimmed == ReadyLine)
+            {
+                HelperDied = _lockdownUnchecked;
+                return null;
+            }
             if (trimmed == NoHandshakeLine) return "ERR_WG_NO_HANDSHAKE";
         }
         return "ERR_WG_START_FAILED";
@@ -568,6 +649,7 @@ public sealed class WgTunnelSession(WgTunnelSession.IProcessHost processHost)
             if (holdOnLoss && clean.PersistKillSwitch) arguments.Add(PersistKillSwitchArgument);
             if (!clean.BlockLan) arguments.Add(AllowLanArgument);
             if (clean.AllowDiscovery) arguments.Add(AllowDiscoveryArgument);
+            if (blockLeaks && clean.BlockUdp) arguments.Add(BlockUdpArgument);
             if (clean.ExcludeCidrs.Count > 0)
             {
                 arguments.Add(ExcludeCidrsArgument);
@@ -625,9 +707,30 @@ public sealed class ElevatedTunnelHost(string executablePath) : WgTunnelSession.
     /// <summary>How long to wait for the elevated child to pick up the pipe.</summary>
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(60);
 
+    /// <summary>What runs the tunnel: a process, or the service of ADR-0022.</summary>
+    internal interface IChild : IDisposable
+    {
+        bool HasExited { get; }
+        int ExitCode { get; }
+        bool WaitForExit(TimeSpan timeout);
+        void Kill();
+    }
+
+    private sealed class ProcessChild(Process process) : IChild
+    {
+        public bool HasExited => process.HasExited;
+        public int ExitCode => process.ExitCode;
+        public bool WaitForExit(TimeSpan timeout) => process.WaitForExit((int)timeout.TotalMilliseconds);
+        public void Kill() => process.Kill(entireProcessTree: true);
+        public void Dispose() => process.Dispose();
+    }
+
+    /// <summary>The service takes no other shape of name.</summary>
+    internal static string NewPipeName() => "relay-wg-" + Guid.NewGuid().ToString("N");
+
     public WgTunnelSession.IProcessHandle Start(string arguments)
     {
-        var name = "relay-wg-" + Guid.NewGuid().ToString("N");
+        var name = NewPipeName();
         // One instance, and the elevated child is the only thing that will ever
         // connect. In only means "the app writes"; the client's readiness comes
         // back the other way, so this is duplex.
@@ -662,14 +765,20 @@ public sealed class ElevatedTunnelHost(string executablePath) : WgTunnelSession.
             pipe.Dispose();
             throw;
         }
+        return Talk(new ProcessChild(process), pipe, ConnectTimeout);
+    }
 
+    /// <summary>Waits until <paramref name="process"/> has come to the pipe. Both are closed when it does not.</summary>
+    internal static WgTunnelSession.IProcessHandle Talk(
+        IChild process, System.IO.Pipes.NamedPipeServerStream pipe, TimeSpan patience)
+    {
         try
         {
             // Waits for the child, and stops waiting if it dies first — an
             // elevated process that fails immediately would otherwise leave
             // this blocked on a connection that is never coming.
             var connected = pipe.WaitForConnectionAsync();
-            var deadline = DateTimeOffset.UtcNow + ConnectTimeout;
+            var deadline = DateTimeOffset.UtcNow + patience;
             while (!connected.Wait(TimeSpan.FromMilliseconds(250)))
             {
                 if (process.HasExited)
@@ -685,7 +794,7 @@ public sealed class ElevatedTunnelHost(string executablePath) : WgTunnelSession.
         }
         catch
         {
-            try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+            try { if (!process.HasExited) process.Kill(); } catch { }
             pipe.Dispose();
             process.Dispose();
             throw;
@@ -754,12 +863,12 @@ public sealed class ElevatedTunnelHost(string executablePath) : WgTunnelSession.
         /// <summary>How long a single read may block before the caller's own deadline is re-checked.</summary>
         private const int ReadSliceMs = 1000;
 
-        private readonly Process _process;
+        private readonly IChild _process;
         private readonly System.IO.Pipes.NamedPipeServerStream _pipe;
         private readonly StreamWriter _writer;
         private readonly StreamReader _reader;
 
-        public Handle(Process process, System.IO.Pipes.NamedPipeServerStream pipe)
+        public Handle(IChild process, System.IO.Pipes.NamedPipeServerStream pipe)
         {
             _process = process;
             _pipe = pipe;
@@ -811,9 +920,9 @@ public sealed class ElevatedTunnelHost(string executablePath) : WgTunnelSession.
         /// </summary>
         public void CloseInput() => _pipe.Dispose();
 
-        public bool WaitForExit(TimeSpan timeout) => _process.WaitForExit((int)timeout.TotalMilliseconds);
+        public bool WaitForExit(TimeSpan timeout) => _process.WaitForExit(timeout);
 
-        public void Kill() => _process.Kill(entireProcessTree: true);
+        public void Kill() => _process.Kill();
 
         public void Dispose()
         {

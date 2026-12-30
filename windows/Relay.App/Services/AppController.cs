@@ -21,8 +21,14 @@ public sealed class AppController(IProxyStore proxyStore, IBackupStore backupSto
 
     // Properties, not static fields: Instance above is built before any static field
     // below it is set, so as fields both of these reached the session as null.
-    private static string TunnelExecutablePath =>
+    internal static string TunnelExecutablePath =>
         Path.Combine(AppContext.BaseDirectory, "relaywg-client.exe");
+
+    private static TunnelHost NewTunnelHost() => new(TunnelExecutablePath, PermissionOnce.IsEnabled, why =>
+    {
+        LocalLog.Add(why);
+        Instance.SetWindowsMayAsk(true); // It is what this says.
+    });
 
     private static string PersistentKillSwitchMarkerPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -34,10 +40,9 @@ public sealed class AppController(IProxyStore proxyStore, IBackupStore backupSto
     /// next to it — the DLL is loaded from the executable's own directory, so
     /// the two travel together or neither works.
     /// </summary>
-    private readonly WgTunnelSession _tunnel = new(new ElevatedTunnelHost(TunnelExecutablePath));
+    private readonly WgTunnelSession _tunnel = new(NewTunnelHost());
     private readonly PersistentLockdown _lockdown = new(
-        PersistentKillSwitchMarkerPath,
-        () => ElevatedTunnelHost.ClearPersistentKillSwitch(TunnelExecutablePath));
+        PersistentKillSwitchMarkerPath, () => NewTunnelHost().ClearPersistentKillSwitch());
     private readonly AdbCable _cable = new();
 
     /// <summary>The open cable, from pairing until the session ends. Swapped atomically, so it is closed once.</summary>
@@ -46,8 +51,8 @@ public sealed class AppController(IProxyStore proxyStore, IBackupStore backupSto
     /// <summary>Counts opens and closes, so an open that finishes after a close is dropped.</summary>
     private int _cableTurn;
 
-    /// <summary>Counts disconnects, so an attempt can tell that it was cancelled.</summary>
-    private int _disconnects;
+    /// <summary>Cancelled by a disconnect, so the attempt it belongs to stops waiting for the phone.</summary>
+    private CancellationTokenSource _attempt = new();
     private readonly object _gate = new();
     private readonly object _sessionLock = new(); // serializes all _session IO
     private CancellationTokenSource? _supervisor;
@@ -80,6 +85,18 @@ public sealed class AppController(IProxyStore proxyStore, IBackupStore backupSto
     /// </summary>
     public bool LeakProtectionUnavailable => _tunnel.LeakProtectionUnavailable;
 
+    /// <summary>Whether Windows may be asking the person something now. False once the tunnel runs, or when nobody is asked.</summary>
+    public bool WindowsMayAsk { get; private set; } = true;
+
+    private void SetWindowsMayAsk(bool may)
+    {
+        if (WindowsMayAsk == may) return;
+        WindowsMayAsk = may;
+        StateChanged?.Invoke();
+    }
+
+    private int _waitingWired;
+
     /// <summary>True while a tunnel the phone never answered is being tried again over the USB cable.</summary>
     public bool TryingCable { get; private set; }
 
@@ -106,6 +123,59 @@ public sealed class AppController(IProxyStore proxyStore, IBackupStore backupSto
             }
         }
         return result;
+    }
+
+    /// <summary>One start at a time: a second would end the first one's.</summary>
+    private readonly SemaphoreSlim _helperTurn = new(1);
+
+    /// <summary>
+    /// Has the phone on the cable start Relay's own helper, when a VPN there keeps this
+    /// PC out of the network (ADR-0017). It may ask the person, for up to a minute.
+    /// Returns where the helper stands, and whether this PC reaches it there; null without one.
+    /// </summary>
+    public async Task<(string Host, int Port, bool Reachable)?> StartHelperAsync(string serial, string? host = null)
+    {
+        await _helperTurn.WaitAsync();
+        try
+        {
+            var said = await Task.Run(() => _cable.StartHelper(serial, Environment.MachineName, host));
+            LocalLog.Add(said.Host is null
+                ? $"The phone's helper was not started: {said.Answer}"
+                : $"The phone's helper stands at {said.Host}:{said.Port}{(said.Keep ? ", and is kept until the phone restarts" : "")}");
+            if (said.Host is null) return null;
+            // It may stand on a network this PC is not on.
+            var reachable = await Task.Run(() => Answers(said.Host, AdbCable.PhonePairingPort));
+            if (!reachable) LocalLog.Add("This PC cannot reach it on the network; staying on the cable");
+            return (said.Host, said.Port, reachable);
+        }
+        finally
+        {
+            _helperTurn.Release();
+        }
+    }
+
+    /// <summary>
+    /// The same for a phone that says it is blocked, if it happens to be on the cable.
+    /// Starts no adb server. False when the phone is not there, so it was not asked.
+    /// </summary>
+    public async Task<bool> HelpBlockedPhoneAsync(string model, string host)
+    {
+        if (await Task.Run(() => _cable.FindReady(model)) is not { } phone) return false;
+        await StartHelperAsync(phone.Serial, host);
+        return true;
+    }
+
+    private static bool Answers(string host, int port)
+    {
+        try
+        {
+            using var client = new System.Net.Sockets.TcpClient(System.Net.Sockets.AddressFamily.InterNetwork);
+            return client.ConnectAsync(host, port).Wait(TimeSpan.FromSeconds(3));
+        }
+        catch (AggregateException)
+        {
+            return false;
+        }
     }
 
     /// <summary>
@@ -251,7 +321,7 @@ public sealed class AppController(IProxyStore proxyStore, IBackupStore backupSto
     /// <summary>Rollback with verification (AC1.4); state reflects the outcome truthfully.</summary>
     public async Task DisconnectAsync()
     {
-        Interlocked.Increment(ref _disconnects);
+        Volatile.Read(ref _attempt).Cancel();
         try
         {
             await StopSessionAsync();
@@ -353,8 +423,17 @@ public sealed class AppController(IProxyStore proxyStore, IBackupStore backupSto
         }
         if (!Dispatch("start", payload)) return;
         CableError = null;
-        var disconnects = Volatile.Read(ref _disconnects);
-        bool Cancelled() => Volatile.Read(ref _disconnects) != disconnects;
+        if (Interlocked.Exchange(ref _waitingWired, 1) == 0) _tunnel.WaitingForPhone += () =>
+        {
+            WindowsMayAsk = false;
+            // Always said: it is also from now on that the tunnel can be led to a phone that has moved.
+            StateChanged?.Invoke();
+        };
+        var attempt = new CancellationTokenSource();
+        Volatile.Write(ref _attempt, attempt);
+        bool Cancelled() => attempt.IsCancellationRequested;
+        SetWindowsMayAsk(await Task.Run(() => !PermissionOnce.IsEnabled() ||
+            ServiceTunnel.Me() is not { } me || !ServiceTunnel.IsReady(TunnelExecutablePath, me)));
 
         var overCable = string.Equals(payload.Transport, QrPayload.TransportAdb, StringComparison.OrdinalIgnoreCase)
             || payload.Host == "127.0.0.1";
@@ -382,13 +461,14 @@ public sealed class AppController(IProxyStore proxyStore, IBackupStore backupSto
         var starting = System.Diagnostics.Stopwatch.StartNew();
         try
         {
-            started = await TunnelConnectLocked(payload.Wg, payload.Host, overCable ? Volatile.Read(ref _cableLink)?.TunnelEndpoint : null);
+            started = await TunnelConnectLocked(payload.Wg, payload.Host, attempt.Token, overCable ? Volatile.Read(ref _cableLink)?.TunnelEndpoint : null);
 
             // The keys are good and the network is what failed, so the same keys go
-            // over the cable: the phone does not have to ask again.
-            if (started.ErrorCode == "ERR_WG_NO_HANDSHAKE" && !overCable && payload.Name is { } name && !Cancelled())
+            // over the cable: the phone does not have to ask again. Another phone there
+            // cannot answer them, so one without a name (the long code) is tried too.
+            if (started.ErrorCode == "ERR_WG_NO_HANDSHAKE" && !overCable && !Cancelled())
             {
-                var opened = await OpenCableAsync(name);
+                var opened = await OpenCableAsync(payload.Name);
                 CableError = opened.ErrorCode;
                 if (opened.Link is { } link && !Cancelled())
                 {
@@ -396,7 +476,7 @@ public sealed class AppController(IProxyStore proxyStore, IBackupStore backupSto
                     payload = payload with { Host = "127.0.0.1", Transport = QrPayload.TransportAdb };
                     lock (_gate) { if (StateName == "Preparing") Payload = payload; }
                     SetTryingCable(true);
-                    started = await TunnelConnectLocked(payload.Wg!, payload.Host, link.TunnelEndpoint);
+                    started = await TunnelConnectLocked(payload.Wg!, payload.Host, attempt.Token, link.TunnelEndpoint);
                 }
             }
         }
@@ -412,10 +492,8 @@ public sealed class AppController(IProxyStore proxyStore, IBackupStore backupSto
         }
         if (Cancelled())
         {
-            // Disconnect owns the state from here. It may have looked before there
-            // was a tunnel to stop.
-            try { await TunnelDisconnectLocked(); } catch { }
-            await CloseCableAsync();
+            // Disconnect owns the state, the tunnel and the cable from here. Another
+            // attempt may be up by now, and stopping "the tunnel" would stop that one.
             return;
         }
         if (!started.Ok)
@@ -484,10 +562,10 @@ public sealed class AppController(IProxyStore proxyStore, IBackupStore backupSto
     /// </summary>
     private void StartTunnelWatch()
     {
-        // With the kill switch on the tunnel outlives a quiet phone, so the
-        // process is still there and the loop below has nothing to see. This is
-        // how that state reaches the screen instead: as Reconnecting, which is
-        // what it is -- WireGuard keeps trying, and the same session coming
+        // The tunnel outlives a quiet phone, for a minute and with the kill switch on
+        // for good, so the process is still there and the loop below has nothing to
+        // see. This is how that state reaches the screen instead: as Reconnecting,
+        // which is what it is -- WireGuard keeps trying, and the same session coming
         // back resumes with nothing pressed.
         if (Interlocked.Exchange(ref _peerEventsWired, 1) == 0)
         {
@@ -495,10 +573,12 @@ public sealed class AppController(IProxyStore proxyStore, IBackupStore backupSto
             {
                 if (StateName != "Connected") return;
                 LocalLog.Add(lost
-                    ? "The phone stopped answering — kill switch holding traffic until it is back"
+                    ? "The phone stopped answering — waiting for it to come back"
                     : "The phone is answering again");
                 SetReconnecting(lost);
             };
+            _tunnel.NetworkChanged += () =>
+                LocalLog.Add("The phone's internet takes another way now; names are looked up again");
         }
         StopSupervisor();
         var watch = new CancellationTokenSource();
@@ -515,6 +595,12 @@ public sealed class AppController(IProxyStore proxyStore, IBackupStore backupSto
                         if (Volatile.Read(ref _cableLink) is { } link && _cable.Restore(link))
                             LocalLog.Add("The USB cable is back; its port is open again");
                         continue;
+                    }
+                    if (_tunnel.PhoneStopped)
+                    {
+                        LocalLog.Add("The tunnel stopped — the phone stopped sharing");
+                        Fail("ERR_PHONE_STOPPED");
+                        return;
                     }
                     LocalLog.Add("The tunnel stopped — the phone is no longer answering");
                     Fail("ERR_CONNECTION_LOST");
@@ -540,7 +626,8 @@ public sealed class AppController(IProxyStore proxyStore, IBackupStore backupSto
         {
             ("Account", AccountKind()),
             ("Guards", $"leak protection {(LeakProtectionUnavailable ? "failed" : OnOff(LeakProtection.IsEnabled()))}, " +
-                $"kill switch {OnOff(KillSwitch.IsEnabled())}, block local network {OnOff(LeakExclusions.LoadOrDefault().BlockLan)}"),
+                $"kill switch {OnOff(KillSwitch.IsEnabled())}, block local network {OnOff(LeakExclusions.LoadOrDefault().BlockLan)}, " +
+                $"block UDP {OnOff(LeakExclusions.LoadOrDefault().BlockUdp)}"),
         };
         if (!_tunnel.IsRunning) return facts;
         facts.Add(("Tunnel", LatestTunnelStats is { } s ? $"{s.RxBytes} bytes in, {s.TxBytes} bytes out" : "no counters yet"));
@@ -590,7 +677,7 @@ public sealed class AppController(IProxyStore proxyStore, IBackupStore backupSto
     private int _peerEventsWired;
 
     /// <summary>How often the tunnel is checked for having gone.</summary>
-    private static readonly TimeSpan TunnelWatchInterval = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan TunnelWatchInterval = TimeSpan.FromSeconds(2);
 
     /// <summary>
     /// Points a live tunnel at the phone's new address
@@ -608,7 +695,8 @@ public sealed class AppController(IProxyStore proxyStore, IBackupStore backupSto
     /// </summary>
     public async Task RoamAsync(string host, int port)
     {
-        if (StateName != "Connected" || Payload is null) return;
+        // Also before the first answer: a phone that just goes over to its helper gives none at its old port.
+        if (StateName is not ("Connected" or "Preparing") || Payload is null) return;
         if (Payload.Host == host && Payload.Port == port) return;
         // On the cable on purpose: the phone's beacons describe the network it left.
         if (Payload.Transport == QrPayload.TransportAdb) return;
@@ -617,7 +705,13 @@ public sealed class AppController(IProxyStore proxyStore, IBackupStore backupSto
         bool moved;
         try
         {
-            moved = await Task.Run(() => { lock (_sessionLock) return _tunnel.Roam(host, port); });
+            // While it connects the lock is held until the phone has answered, which this may be needed for.
+            var connecting = StateName == "Preparing";
+            moved = await Task.Run(() =>
+            {
+                if (connecting) return !TryingCable && _tunnel.Roam(host, port);
+                lock (_sessionLock) return _tunnel.Roam(host, port);
+            });
         }
         catch (Exception ex)
         {
@@ -635,7 +729,7 @@ public sealed class AppController(IProxyStore proxyStore, IBackupStore backupSto
             // Re-checked under the lock: a Disconnect may have landed while the
             // write was in flight, and rewriting the payload afterwards would
             // leave the next screen describing a tunnel that is gone.
-            if (StateName != "Connected" || Payload is null) return;
+            if (StateName is not ("Connected" or "Preparing" or "Advertising") || Payload is null) return;
             Payload = Payload with { Host = host, Port = port };
         }
         LocalLog.Add($"The phone moved from {from} to {host}:{port}; the tunnel followed");
@@ -660,6 +754,7 @@ public sealed class AppController(IProxyStore proxyStore, IBackupStore backupSto
     private Task<WgTunnelSession.Result> TunnelConnectLocked(
         WgParams wg,
         string host,
+        CancellationToken cancel,
         string? wgTcpBridgeEndpoint = null) =>
         Task.Run(() =>
         {
@@ -694,7 +789,8 @@ public sealed class AppController(IProxyStore proxyStore, IBackupStore backupSto
                         hold,
                         exclusions with { PersistKillSwitch = persist },
                         wgTcpBridgeEndpoint,
-                        emitStats: true);
+                        emitStats: true,
+                        cancel);
                     return new(result, _tunnel.HelperDied);
                 });
             }

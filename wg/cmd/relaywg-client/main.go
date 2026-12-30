@@ -49,6 +49,7 @@ import (
 	"golang.zx2c4.com/wireguard/tun"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 
+	"github.com/Mahdi-mortazavi/relay/wg/internal/phoneline"
 	"github.com/Mahdi-mortazavi/relay/wg/internal/tcpbridge"
 )
 
@@ -58,8 +59,11 @@ const (
 	mtu = 1420
 
 	// Lower than any physical adapter's, so the tunnel wins for the prefixes it
-	// is given without having to delete anyone else's routes.
-	routeMetric = 5
+	// is given without having to delete anyone else's routes. It was 5, which is what
+	// Windows gives the fastest adapters by itself. Windows asks every network for a
+	// name and waits for the ones it prefers, so on such a PC each name waited twelve
+	// seconds for a resolver that the leak filters keep it from reaching.
+	routeMetric = 0
 
 	// Ends the configuration on stdin without closing it. See [readConfig].
 	configTerminator = "END-CONFIG"
@@ -73,6 +77,10 @@ const (
 	// come up; with -strict-leak-block=false, it warns and continues.
 	leakProtectionFailedLine = "LEAK-PROTECTION-FAILED"
 
+	// Printed when Windows' filter service is off, so nobody can tell whether an
+	// earlier kill switch is stored in it. It would be back with the service.
+	lockdownUncheckedLine = "LOCKDOWN-UNCHECKED"
+
 	// Prefix of the line the app sends when the phone turns up at a new address,
 	// e.g. "ENDPOINT 192.168.1.14:51820". See [roam].
 	endpointPrefix = "ENDPOINT "
@@ -84,15 +92,20 @@ const (
 	// How long to wait for the first handshake before giving up on the peer.
 	handshakeTimeout = 20 * time.Second
 
-	// How stale the last handshake may get before the peer counts as gone.
+	// How stale the last handshake may get before a peer that does not answer on the
+	// line (ADR-0019) counts as gone.
 	handshakeStale = 3 * time.Minute
 
 	handshakePoll = 250 * time.Millisecond
 
-	// Printed with -hold-on-loss when the peer goes quiet and again when it
-	// answers. See [watchPeer].
+	// Printed when the peer goes quiet and again when it answers. See [watchPeer].
 	peerLostLine = "PEER-LOST"
 	peerBackLine = "PEER-BACK"
+
+	// Printed when the phone says that it has stopped sharing, and when its internet
+	// takes another way.
+	peerStoppedLine    = "PEER-STOPPED"
+	networkChangedLine = "NETWORK-CHANGED"
 )
 
 type runConfig struct {
@@ -114,41 +127,32 @@ type runConfig struct {
 	allowDiscovery    bool
 	discoveryApp      string
 	excludePrefixes   []netip.Prefix
+	clearKillSwitch   bool
+	// keepFor is the account to leave the service for, once permission was given (ADR-0022).
+	keepFor string
+	// peerNearby is that only a phone on a local network will do.
+	peerNearby bool
+	// blockUDP keeps every program's UDP out of the tunnel, except its lookups.
+	blockUDP bool
 }
 
 func main() {
-	name := flag.String("name", "Relay", "adapter name")
-	address := flag.String("address", "10.13.37.2/32", "this end of the tunnel (IPv4)")
-	address6 := flag.String("address6", "", "optional dual-stack IPv6 address on the tunnel (e.g. fd13:37::2/128)")
-	dns := flag.String("dns", "", "DNS server to set on the adapter; empty leaves it alone")
-	dns6 := flag.String("dns6", "", "optional IPv6 DNS server to set on the adapter")
-	routes := flag.String("routes", "0.0.0.0/0", "comma-separated prefixes to send through the tunnel")
-	routes6 := flag.String("routes6", "", "comma-separated IPv6 prefixes to send through the tunnel (defaults to ::/0 when -address6 is set)")
-	wgTcpBridge := flag.String("wg-tcp-bridge", "", "optional WireGuard-over-TCP loopback/ADB bridge endpoint (e.g. 127.0.0.1:51821)")
-	emitStats := flag.Bool("emit-stats", false, "periodically emit STATS rx=<bytes> tx=<bytes> lines on the control channel")
-	pipe := flag.String("config-pipe", "",
-		"named pipe carrying the configuration and readiness; stdin/stdout when empty")
-	blockLeaks := flag.Bool("block-leaks", true,
-		"block traffic that would bypass the tunnel (non-tunnel adapters, other resolvers, IPv6, mDNS/LLMNR/NBNS)")
-	strictLeakBlock := flag.Bool("strict-leak-block", true,
-		"fail closed and refuse to bring up the tunnel if WFP leak protection cannot be installed")
-	holdOnLoss := flag.Bool("hold-on-loss", false,
-		"kill switch: when the phone stops answering, keep the tunnel's routes and filters active so nothing leaks")
-	persistKillSwitch := flag.Bool("persist-killswitch", false,
-		"with -hold-on-loss, persist WFP lockdown filters across process crashes until DISCONNECT or -clear-killswitch")
-	clearKillSwitch := flag.Bool("clear-killswitch", false,
-		"remove any persisted Relay kill-switch filters from Windows Filtering Platform and exit")
-	allowLAN := flag.Bool("allow-lan", false,
-		"exclusion: permit RFC1918 and link-local IPv4 LAN traffic outside the tunnel, local name lookups included (DNS stays blocked)")
-	allowDiscovery := flag.Bool("allow-discovery", false,
-		"exclusion: permit Relay UI UDP port 47654 discovery and roaming beacons on physical adapters")
-	discoveryApp := flag.String("discovery-app", "",
-		"optional path to Relay.App.exe used with -allow-discovery")
-	excludeCIDRs := flag.String("exclude-cidrs", "",
-		"exclusion: comma-separated CIDR prefixes allowed to bypass the tunnel (non-DNS only)")
-	flag.Parse()
-
-	if *clearKillSwitch {
+	if handled, err := runServiceCommand(os.Args[1:]); handled {
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "relaywg-client: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+	cfg, err := parseOptions(os.Args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		return
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "relaywg-client: %v\n", err)
+		os.Exit(1)
+	}
+	if cfg.clearKillSwitch {
 		if err := clearPersistentKillSwitch(); err != nil {
 			fmt.Fprintf(os.Stderr, "relaywg-client: clear kill-switch failed: %v\n", err)
 			os.Exit(1)
@@ -156,22 +160,80 @@ func main() {
 		fmt.Fprintln(os.Stderr, "relaywg-client: persistent kill-switch filters cleared")
 		return
 	}
+	if cfg.keepFor != "" {
+		// The connection the person is waiting for matters more. Without it they are asked again.
+		if err := installService(cfg.keepFor); err != nil {
+			fmt.Fprintf(os.Stderr, "relaywg-client: permission could not be kept: %v\n", err)
+		}
+	}
+	if err := run(cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "relaywg-client: %v\n", err)
+		os.Exit(exitCodeOf(err))
+	}
+}
+
+func exitCodeOf(err error) int {
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, errFiltersLeft):
+		return exitFiltersLeft
+	}
+	return exitCleanFailure
+}
+
+func parseOptions(args []string) (runConfig, error) {
+	flags := flag.NewFlagSet("relaywg-client", flag.ContinueOnError)
+	name := flags.String("name", "Relay", "adapter name")
+	address := flags.String("address", "10.13.37.2/32", "this end of the tunnel (IPv4)")
+	address6 := flags.String("address6", "", "optional dual-stack IPv6 address on the tunnel (e.g. fd13:37::2/128)")
+	dns := flags.String("dns", "", "DNS server to set on the adapter; empty leaves it alone")
+	dns6 := flags.String("dns6", "", "optional IPv6 DNS server to set on the adapter")
+	routes := flags.String("routes", "0.0.0.0/0", "comma-separated prefixes to send through the tunnel")
+	routes6 := flags.String("routes6", "", "comma-separated IPv6 prefixes to send through the tunnel (defaults to ::/0 when -address6 is set)")
+	wgTcpBridge := flags.String("wg-tcp-bridge", "", "optional WireGuard-over-TCP loopback/ADB bridge endpoint (e.g. 127.0.0.1:51821)")
+	emitStats := flags.Bool("emit-stats", false, "periodically emit STATS rx=<bytes> tx=<bytes> lines on the control channel")
+	pipe := flags.String("config-pipe", "",
+		"named pipe carrying the configuration and readiness; stdin/stdout when empty")
+	blockLeaks := flags.Bool("block-leaks", true,
+		"block traffic that would bypass the tunnel (non-tunnel adapters, other resolvers, IPv6, mDNS/LLMNR/NBNS)")
+	strictLeakBlock := flags.Bool("strict-leak-block", true,
+		"fail closed and refuse to bring up the tunnel if WFP leak protection cannot be installed")
+	holdOnLoss := flags.Bool("hold-on-loss", false,
+		"kill switch: when the phone stops answering, keep the tunnel's routes and filters active so nothing leaks")
+	persistKillSwitch := flags.Bool("persist-killswitch", false,
+		"with -hold-on-loss, persist WFP lockdown filters across process crashes until DISCONNECT or -clear-killswitch")
+	clearKillSwitch := flags.Bool("clear-killswitch", false,
+		"remove any persisted Relay kill-switch filters from Windows Filtering Platform and exit")
+	allowLAN := flags.Bool("allow-lan", false,
+		"exclusion: permit RFC1918 and link-local IPv4 LAN traffic outside the tunnel, local name lookups included (DNS stays blocked)")
+	allowDiscovery := flags.Bool("allow-discovery", false,
+		"exclusion: permit Relay UI UDP port 47654 discovery and roaming beacons on physical adapters")
+	discoveryApp := flags.String("discovery-app", "",
+		"optional path to Relay.App.exe used with -allow-discovery")
+	blockUDP := flags.Bool("block-udp", false,
+		"refuse UDP inside the tunnel except lookups, for a VPN on the phone that does not carry it")
+	excludeCIDRs := flags.String("exclude-cidrs", "",
+		"exclusion: comma-separated CIDR prefixes allowed to bypass the tunnel (non-DNS only)")
+	keepFor := flags.String("keep-permission", "",
+		"account to leave the tunnel service for, so that it is not asked again")
+	if err := flags.Parse(args); err != nil {
+		return runConfig{}, err
+	}
 
 	parsedCIDRs, err := parsePrefixExclusions(*excludeCIDRs)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "relaywg-client: %v\n", err)
-		os.Exit(1)
+		return runConfig{}, err
 	}
 	var validatedBridge string
 	if strings.TrimSpace(*wgTcpBridge) != "" {
 		validatedBridge, err = tcpbridge.ValidateAddr(*wgTcpBridge)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "relaywg-client: %v\n", err)
-			os.Exit(1)
+			return runConfig{}, err
 		}
 	}
 
-	cfg := runConfig{
+	return runConfig{
 		name:              *name,
 		address:           *address,
 		address6:          *address6,
@@ -190,28 +252,37 @@ func main() {
 		allowDiscovery:    *allowDiscovery,
 		discoveryApp:      *discoveryApp,
 		excludePrefixes:   parsedCIDRs,
-	}
-
-	if err := run(cfg); err != nil {
-		fmt.Fprintf(os.Stderr, "relaywg-client: %v\n", err)
-		if errors.Is(err, errFiltersLeft) {
-			os.Exit(exitFiltersLeft)
-		}
-		os.Exit(1)
-	}
+		clearKillSwitch:   *clearKillSwitch,
+		keepFor:           *keepFor,
+		blockUDP:          *blockUDP,
+	}, nil
 }
 
-func run(cfg runConfig) (failure error) {
+func run(cfg runConfig) error {
 	channel, err := openChannel(cfg.pipe)
 	if err != nil {
 		return err
 	}
 	defer channel.Close()
+	return runOn(cfg, channel)
+}
 
+// runOn is [run] on a channel that is open already.
+func runOn(cfg runConfig, channel io.ReadWriter) (failure error) {
 	reader := bufio.NewReader(channel)
 	config, parentGone, err := readConfig(reader)
 	if err != nil {
 		return err
+	}
+	if parentGone && cfg.pipe != "" {
+		// By hand, the end of stdin ends the configuration. The app ends it with a
+		// line, so this is Cancel, and what was read may be half of one.
+		return errHungUp
+	}
+	if cfg.peerNearby {
+		if err := peersNearby(config); err != nil {
+			return err
+		}
 	}
 
 	prefix, err := netip.ParsePrefix(cfg.address)
@@ -294,7 +365,9 @@ func run(cfg runConfig) (failure error) {
 
 	// Always the same identity, or Windows takes every connection for a network it
 	// has never seen: "Relay 9", asked about and probed from scratch (#204).
-	adapter, err := tun.CreateTUNWithRequestedGUID(cfg.name, adapterGUID(cfg.name), mtu)
+	adapter, err := createAdapter(func() (tun.Device, error) {
+		return tun.CreateTUNWithRequestedGUID(cfg.name, adapterGUID(cfg.name), mtu)
+	})
 	if err != nil {
 		return fmt.Errorf("could not create the %q adapter (Administrator required): %w", cfg.name, err)
 	}
@@ -320,27 +393,6 @@ func run(cfg runConfig) (failure error) {
 		}
 	}()
 
-	// A lockdown an earlier crash left behind only permits an adapter that is
-	// gone. Unless it is cleared this tunnel handshakes and carries nothing, and
-	// the app would be told that nothing is left to clear.
-	clearEarlier := func() error {
-		err := clearPersistentKillSwitch()
-		if errors.Is(err, errNoFilterEngine) {
-			// Then no filter is in force either.
-			fmt.Fprintf(os.Stderr, "could not look for an earlier kill switch: %v\n", err)
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("clearing an earlier kill switch: %w: %w", errFiltersLeft, err)
-		}
-		return nil
-	}
-	if !persistent {
-		if err := clearEarlier(); err != nil {
-			return err
-		}
-	}
-
 	if cfg.blockLeaks {
 		stop, err := enableLeakProtection(leakOptions{
 			tunLUID:         uint64(luid),
@@ -351,6 +403,7 @@ func run(cfg runConfig) (failure error) {
 			discoveryApp:    cfg.discoveryApp,
 			excludePrefixes: cfg.excludePrefixes,
 			persistent:      persistent,
+			blockUDP:        cfg.blockUDP,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "leak protection unavailable: %v\n", err)
@@ -359,11 +412,6 @@ func run(cfg runConfig) (failure error) {
 			}
 			if cfg.strictLeakBlock {
 				return fmt.Errorf("refusing to start without WFP leak protection: %w", err)
-			}
-			if persistent { // it would have replaced the earlier one, and did not
-				if err := clearEarlier(); err != nil {
-					return err
-				}
 			}
 		} else {
 			stopWfp = stop
@@ -375,8 +423,16 @@ func run(cfg runConfig) (failure error) {
 		}
 	}
 
-	cleanupBypassRoutes := installBypassRoutes(uint64(luid), cfg.excludePrefixes, cfg.allowLAN)
-	defer cleanupBypassRoutes()
+	// A lockdown an earlier crash left behind only permits an adapter that is
+	// gone. Unless it is cleared this tunnel handshakes and carries nothing, and
+	// the app would be told that nothing is left to clear. After the new filters
+	// and not before, or the machine is open in between. New persistent ones have
+	// already replaced it.
+	if stopWfp == nil || !persistent {
+		if err := clearEarlierLockdown(clearPersistentKillSwitch, channel); err != nil {
+			return err
+		}
+	}
 
 	// Cut pre-existing foreign IPv4 TCP connections right away (before waiting
 	// up to 20s for handshake) so long-lived flows don't keep leaking out the
@@ -403,18 +459,54 @@ func run(cfg runConfig) (failure error) {
 		return fmt.Errorf("the tunnel did not come up: %w", err)
 	}
 
-	if err := configureAdapter(luid, prefix, cfg.dns, tunnelRoutes); err != nil {
+	local, err := localNetworks(luid)
+	if err != nil {
+		return err
+	}
+	if err := configureAdapter(luid, prefix, cfg.dns, tunnelRoutesAround(tunnelRoutes, cfg.excludePrefixes, local, netip.IPv4Unspecified())); err != nil {
 		return err
 	}
 	if hasIPv6 {
-		if err := configureAdapter6(luid, prefix6, cfg.dns6, routes6); err != nil {
+		if err := configureAdapter6(luid, prefix6, cfg.dns6, tunnelRoutesAround(routes6, cfg.excludePrefixes, local, netip.IPv6Unspecified())); err != nil {
 			return err
 		}
 	}
 
 	fmt.Fprintf(os.Stderr, "tunnel up on %s via %q\n", prefix, cfg.name)
 
-	if !waitForHandshake(dev, handshakeTimeout) {
+	// Listened to from here on, so that Cancel does not have to wait for a phone
+	// that is not answering. With the configuration read to its end there is
+	// nobody to listen to, and a nil channel never says anything.
+	var commands chan string
+	if !parentGone {
+		commands = make(chan string)
+		go readCommands(reader, commands)
+	}
+
+	peerKey := peerPublicKey(config)
+	follow := func(line string) bool {
+		endpoint, ok := strings.CutPrefix(line, endpointPrefix)
+		if !ok {
+			return false
+		}
+		endpoint = strings.TrimSpace(endpoint)
+		if cfg.peerNearby && !nearby(endpoint) {
+			fmt.Fprintf(os.Stderr, "not following the peer to %q: not a local network\n", endpoint)
+			return false
+		}
+		if err := roam(dev, peerKey, endpoint); err != nil {
+			fmt.Fprintf(os.Stderr, "could not follow the peer to %q: %v\n", endpoint, err)
+			return false
+		}
+		fmt.Fprintf(os.Stderr, "the peer moved to %s\n", endpoint)
+		return true
+	}
+
+	answered, hungUp := waitForHandshake(dev, handshakeTimeout, commands, follow)
+	if hungUp {
+		return errHungUp
+	}
+	if !answered {
 		fmt.Fprintln(os.Stderr, "no handshake: the peer never answered")
 		io.WriteString(channel, noHandshakeLine+"\n")
 		return errors.New("the peer never completed a handshake")
@@ -437,21 +529,18 @@ func run(cfg runConfig) (failure error) {
 		disarmOnExit = false
 	}
 
-	peerKey := peerPublicKey(config)
-
-	var gone <-chan struct{}
-	if cfg.holdOnLoss {
-		go watchPeer(dev, handshakeStale, func(lost bool) {
-			line := peerBackLine
-			if lost {
-				line = peerLostLine
-			}
-			fmt.Fprintf(os.Stderr, "peer %s\n", strings.ToLower(line))
-			io.WriteString(channel, line+"\n")
-		})
-	} else {
-		gone = peerLost(dev)
-	}
+	phone := openPhoneLine(prefix.Addr(), func() {
+		if err := forgetNames(luid); err != nil {
+			fmt.Fprintf(os.Stderr, "browsers were not told that the network changed: %v\n", err)
+		}
+		io.WriteString(channel, networkChangedLine+"\n")
+	})
+	// Before the device closes, and only heard while the phone is still there.
+	defer phone.Leave()
+	gone := watchPeer(dev, phone, cfg.holdOnLoss, func(line string) {
+		fmt.Fprintln(os.Stderr, strings.ToLower(line))
+		io.WriteString(channel, line+"\n")
+	})
 
 	stopBg := make(chan struct{})
 	defer close(stopBg)
@@ -460,17 +549,10 @@ func run(cfg runConfig) (failure error) {
 		go emitTunnelStats(dev, channel, stopBg)
 	}
 
-	intentionalStop := waitForShutdown(reader, parentGone, gone, func(line string) {
-		endpoint, ok := strings.CutPrefix(line, endpointPrefix)
-		if !ok {
-			return
+	intentionalStop := waitForShutdown(commands, gone, func(line string) {
+		if follow(line) {
+			phone.Speak()
 		}
-		endpoint = strings.TrimSpace(endpoint)
-		if err := roam(dev, peerKey, endpoint); err != nil {
-			fmt.Fprintf(os.Stderr, "could not follow the peer to %q: %v\n", endpoint, err)
-			return
-		}
-		fmt.Fprintf(os.Stderr, "the peer moved to %s\n", endpoint)
 	})
 
 	if intentionalStop {
@@ -489,8 +571,19 @@ func roam(dev *device.Device, peerKey, endpoint string) error {
 	if _, err := netip.ParseAddrPort(endpoint); err != nil {
 		return fmt.Errorf("not an address and port: %w", err)
 	}
-	return dev.IpcSet(fmt.Sprintf(
-		"public_key=%s\nupdate_only=true\nendpoint=%s\n", peerKey, endpoint))
+	if err := dev.IpcSet(fmt.Sprintf(
+		"public_key=%s\nupdate_only=true\nendpoint=%s\n", peerKey, endpoint)); err != nil {
+		return err
+	}
+	// Say so at once. Whatever the phone still sends from its old address would lead
+	// this tunnel back there, and it goes on until it hears from the PC at the new one.
+	var key device.NoisePublicKey
+	if key.FromHex(peerKey) == nil {
+		if peer := dev.LookupPeer(key); peer != nil {
+			peer.SendKeepalive()
+		}
+	}
+	return nil
 }
 
 // peerPublicKey returns the peer's key from an IPC configuration.
@@ -516,54 +609,111 @@ func peerEndpointAddr(config string) netip.Addr {
 	return netip.Addr{}
 }
 
-// waitForHandshake reports whether the peer answered within [within].
-func waitForHandshake(dev *device.Device, within time.Duration) bool {
+// waitForHandshake reports whether the peer answered within [within], and stops
+// waiting when the app hangs up. A phone that goes over to its helper meanwhile listens at
+// another port from then on, and gets the time once more there.
+func waitForHandshake(dev *device.Device, within time.Duration, commands <-chan string, follow func(line string) bool) (answered, hungUp bool) {
 	deadline := time.Now().Add(within)
+	moved := false
 	for {
 		if lastHandshakeUnix(dev) > 0 {
-			return true
+			return true, false
 		}
 		if time.Now().After(deadline) {
-			return false
+			return false, false
 		}
-		time.Sleep(handshakePoll)
+		select {
+		case line, open := <-commands:
+			if !open || line == disconnectCommand {
+				return false, true
+			}
+			if follow(line) && !moved {
+				moved = true // Once, or a phone that goes to and fro would hold this for good.
+				deadline = time.Now().Add(within)
+			}
+		case <-time.After(handshakePoll):
+		}
 	}
 }
 
-// peerLost closes when the peer stops handshaking.
-func peerLost(dev *device.Device) <-chan struct{} {
-	lost := make(chan struct{})
+// watchPeer says when the phone stops answering and when it is back. The channel closes
+// once it counts as gone, which with the kill switch on (hold) it never does.
+//
+// A phone that answers on the line is found out in seconds. For an older one there is only
+// the age of its last handshake.
+func watchPeer(dev *device.Device, phone *phoneline.PC, hold bool, say func(line string)) <-chan struct{} {
+	gone := make(chan struct{})
 	go func() {
-		defer close(lost)
-		for {
-			time.Sleep(time.Second)
-			if peerIsStale(lastHandshakeUnix(dev), time.Now(), handshakeStale) {
-				fmt.Fprintln(os.Stderr, "the peer stopped handshaking; tearing down")
+		var pulse phoneline.Pulse
+		var stoppedAt int64
+		lost, stopped := false, phone.Stopped()
+		for beat := time.NewTicker(phoneline.Beat); ; {
+			select {
+			case <-stopped:
+				if !hold {
+					say(peerStoppedLine)
+					close(gone)
+					return
+				}
+				stopped, stoppedAt = nil, time.Now().Unix()
+			case <-beat.C:
+			}
+			last := lastHandshakeUnix(dev)
+			silent, ask := pulse.Take(peerBytes(dev))
+			// The age of a handshake goes by the clock, and a PC that slept for three
+			// minutes would end a session that only had to be spoken to again.
+			stale := false
+			if !phone.Answers() {
+				silent, ask = 0, false
+				stale = peerIsStale(last, time.Now(), handshakeStale)
+			}
+			if ask {
+				phone.Speak()
+			}
+			if !hold && (stale || silent >= phoneline.GoneAfter) {
+				fmt.Fprintln(os.Stderr, "the peer stopped answering; tearing down")
+				close(gone)
 				return
+			}
+			if now := stale || silent >= phoneline.QuietAfter || (stoppedAt != 0 && last <= stoppedAt); now != lost {
+				lost = now
+				if lost {
+					say(peerLostLine)
+				} else {
+					say(peerBackLine)
+				}
 			}
 		}
 	}()
-	return lost
+	return gone
 }
 
-// watchPeer reports the peer going quiet and coming back, for the kill switch.
-func watchPeer(dev *device.Device, stale time.Duration, report func(lost bool)) {
-	lost := false
-	for {
-		time.Sleep(time.Second)
-		if nowLost := peerIsStale(lastHandshakeUnix(dev), time.Now(), stale); nowLost != lost {
-			lost = nowLost
-			report(lost)
-		}
-	}
-}
-
-// peerIsStale is the rule [peerLost] and [watchPeer] share.
+// peerIsStale is the rule for a phone that does not answer on the line.
 func peerIsStale(lastHandshake int64, now time.Time, stale time.Duration) bool {
 	if lastHandshake == 0 {
 		return false
 	}
 	return now.Sub(time.Unix(lastHandshake, 0)) > stale
+}
+
+// peerBytes is what WireGuard has let in from the peer and sent to it.
+func peerBytes(dev *device.Device) (rx, tx int64) {
+	status, err := dev.IpcGet()
+	if err != nil {
+		return 0, 0
+	}
+	for _, line := range strings.Split(status, "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "rx_bytes="); ok {
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+				rx += n
+			}
+		} else if v, ok := strings.CutPrefix(strings.TrimSpace(line), "tx_bytes="); ok {
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+				tx += n
+			}
+		}
+	}
+	return rx, tx
 }
 
 func lastHandshakeUnix(dev *device.Device) int64 {
@@ -595,7 +745,7 @@ func adapterGUID(name string) *windows.GUID {
 	}
 }
 
-func configureAdapter(luid winipcfg.LUID, prefix netip.Prefix, dns string, routes []netip.Prefix) error {
+func configureAdapter(luid winipcfg.LUID, prefix netip.Prefix, dns string, routes []*winipcfg.RouteData) error {
 	if err := luid.SetIPAddressesForFamily(windows.AF_INET, []netip.Prefix{prefix}); err != nil {
 		return fmt.Errorf("setting %s on the adapter: %w", prefix, err)
 	}
@@ -623,21 +773,13 @@ func configureAdapter(luid winipcfg.LUID, prefix netip.Prefix, dns string, route
 		}
 	}
 
-	data := make([]*winipcfg.RouteData, 0, len(routes))
-	for _, route := range routes {
-		data = append(data, &winipcfg.RouteData{
-			Destination: route,
-			NextHop:     netip.IPv4Unspecified(),
-			Metric:      0,
-		})
-	}
-	if err := luid.SetRoutesForFamily(windows.AF_INET, data); err != nil {
+	if err := luid.SetRoutesForFamily(windows.AF_INET, routes); err != nil {
 		return fmt.Errorf("setting routes: %w", err)
 	}
 	return nil
 }
 
-func configureAdapter6(luid winipcfg.LUID, prefix netip.Prefix, dns string, routes []netip.Prefix) error {
+func configureAdapter6(luid winipcfg.LUID, prefix netip.Prefix, dns string, routes []*winipcfg.RouteData) error {
 	if err := luid.SetIPAddressesForFamily(windows.AF_INET6, []netip.Prefix{prefix}); err != nil {
 		return fmt.Errorf("setting IPv6 %s on the adapter: %w", prefix, err)
 	}
@@ -665,15 +807,7 @@ func configureAdapter6(luid winipcfg.LUID, prefix netip.Prefix, dns string, rout
 		}
 	}
 
-	data := make([]*winipcfg.RouteData, 0, len(routes))
-	for _, route := range routes {
-		data = append(data, &winipcfg.RouteData{
-			Destination: route,
-			NextHop:     netip.IPv6Unspecified(),
-			Metric:      0,
-		})
-	}
-	if err := luid.SetRoutesForFamily(windows.AF_INET6, data); err != nil {
+	if err := luid.SetRoutesForFamily(windows.AF_INET6, routes); err != nil {
 		return fmt.Errorf("setting IPv6 routes: %w", err)
 	}
 	return nil
@@ -687,22 +821,7 @@ func emitTunnelStats(dev *device.Device, channel io.Writer, done <-chan struct{}
 		case <-done:
 			return
 		case <-ticker.C:
-			status, err := dev.IpcGet()
-			if err != nil {
-				return
-			}
-			var rx, tx int64
-			for _, line := range strings.Split(status, "\n") {
-				if v, ok := strings.CutPrefix(strings.TrimSpace(line), "rx_bytes="); ok {
-					if n, err := strconv.ParseInt(v, 10, 64); err == nil {
-						rx += n
-					}
-				} else if v, ok := strings.CutPrefix(strings.TrimSpace(line), "tx_bytes="); ok {
-					if n, err := strconv.ParseInt(v, 10, 64); err == nil {
-						tx += n
-					}
-				}
-			}
+			rx, tx := peerBytes(dev)
 			if _, err := fmt.Fprintf(channel, "STATS rx=%d tx=%d\n", rx, tx); err != nil {
 				return
 			}
@@ -719,6 +838,32 @@ var errNoFilterEngine = errors.New("the Windows filter engine is not available")
 var errFiltersLeft = errors.New("the kill switch could not be removed")
 
 const exitFiltersLeft = 3
+
+// errHungUp is Cancel: the app closed its pipe before READY.
+var errHungUp = errors.New("the app hung up before the tunnel was ready")
+
+// exitCleanFailure is every failure that left nothing of this process in Windows. It is
+// not 1, because a killed process exits with that, and it took no filters down
+// (WgTunnelSession.CleanFailureExitCode).
+const exitCleanFailure = 4
+
+// clearEarlierLockdown removes what an earlier session left, or tells the app that
+// nobody could look, so that it does not forget about it.
+func clearEarlierLockdown(clear func() error, app io.Writer) error {
+	err := clear()
+	if errors.Is(err, errNoFilterEngine) {
+		// Then no filter is in force either, and the tunnel can go on.
+		fmt.Fprintf(os.Stderr, "could not look for an earlier kill switch: %v\n", err)
+		if _, err := io.WriteString(app, lockdownUncheckedLine+"\n"); err != nil {
+			return fmt.Errorf("reporting an unchecked kill switch: %w", err)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("clearing an earlier kill switch: %w: %w", errFiltersLeft, err)
+	}
+	return nil
+}
 
 // withResolverRoutes adds a host route for each resolver. Without it an excluded
 // prefix that contains the resolver sends its queries to the physical adapter,
@@ -768,7 +913,9 @@ func openChannel(pipe string) (io.ReadWriteCloser, error) {
 	// is not: the read that waits for a command would hold back every PEER-LOST
 	// and STATS line until the app happened to say something.
 	handle, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE,
-		0, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OVERLAPPED, 0)
+		0, nil, windows.OPEN_EXISTING,
+		// Whoever made the pipe may learn who this is, and may not act in its name.
+		windows.FILE_FLAG_OVERLAPPED|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION, 0)
 	if err != nil {
 		return nil, fmt.Errorf("opening %s: %w", path, err)
 	}
@@ -807,57 +954,40 @@ func readConfig(stdin *bufio.Reader) (config string, parentGone bool, err error)
 	return builder.String(), parentGone, nil
 }
 
+// readCommands passes on what the app says, and closes [commands] when it hangs up.
+func readCommands(channel *bufio.Reader, commands chan<- string) {
+	defer close(commands)
+	scanner := bufio.NewScanner(channel)
+	for scanner.Scan() {
+		commands <- strings.TrimSpace(scanner.Text())
+	}
+}
+
 // waitForShutdown returns true if the shutdown was requested intentionally
 // (explicit DISCONNECT command, console interrupt, or normal non-hold peer loss),
 // and false if the parent pipe broke unexpectedly (crash/kill).
 func waitForShutdown(
-	channel *bufio.Reader,
-	parentAlreadyGone bool,
+	commands <-chan string,
 	peerGone <-chan struct{},
 	onLine func(string),
 ) bool {
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 
-	if parentAlreadyGone {
+	for {
 		select {
 		case <-signals:
 			return true
 		case <-peerGone:
 			return true
-		}
-	}
-
-	closed := make(chan struct{})
-	disconnected := make(chan struct{})
-	go func() {
-		defer close(closed)
-		scanner := bufio.NewScanner(channel)
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
+		case line, open := <-commands:
+			if !open {
+				return false
+			}
 			if line == disconnectCommand {
-				close(disconnected)
-				return
+				return true
 			}
 			onLine(line)
-		}
-	}()
-
-	select {
-	case <-signals:
-		return true
-	case <-disconnected:
-		return true
-	case <-peerGone:
-		return true
-	case <-closed:
-		// The app sends DISCONNECT and closes straight after, so both can be
-		// ready by now and select picks either one.
-		select {
-		case <-disconnected:
-			return true
-		default:
-			return false
 		}
 	}
 }
@@ -886,4 +1016,17 @@ func replaceIpcEndpoint(ipcConfig, newEndpoint string) string {
 		out.WriteByte('\n')
 	}
 	return out.String()
+}
+
+// createAdapter tries a second time. WinTun gives Windows fifteen seconds to bring a new
+// adapter up. Just after a tunnel that was killed, Windows is still removing the adapter
+// it left, and that can take longer: the first connection after a crash then failed, and
+// the next one worked. Being refused is not that, and would only be refused again.
+func createAdapter(create func() (tun.Device, error)) (tun.Device, error) {
+	adapter, err := create()
+	if err == nil || errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		return adapter, err
+	}
+	fmt.Fprintf(os.Stderr, "the adapter did not come up, trying once more: %v\n", err)
+	return create()
 }

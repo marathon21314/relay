@@ -28,6 +28,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # A shell script with one in it still parses as far as the first run of that line.
+      - name: No merge conflict was committed
+        working-directory: .
+        run: |
+          if git grep -nE '^(<<<<<<<|>>>>>>>) '; then
+            echo "::error::a conflict marker is still in these files"
+            exit 1
+          fi
+
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
@@ -72,6 +81,9 @@ jobs:
         #
         # The endpoint package only: the client's tests need a Windows machine
         # and Administrator, and run in the E2E workflow instead.
+        env:
+          # Google's own adb pairs with internal/localadb in its tests.
+          RELAY_ADB: /usr/local/lib/android/sdk/platform-tools/adb
         run: go test -race -count=1 . ./internal/...
 
       # The same script a developer runs, so the library the app ships is built
@@ -177,6 +189,7 @@ jobs:
             PcPathTest \
             LanCarrierTest \
             VpnPreFlightTest \
+            HomeCardTest \
             EndpointStatsTest
           do
             if [ ! -f "$reports/TEST-io.relay.app.$class.xml" ]; then

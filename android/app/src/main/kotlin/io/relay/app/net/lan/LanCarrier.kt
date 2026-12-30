@@ -4,6 +4,8 @@ import io.relay.app.net.Beacon
 import io.relay.app.net.PairingServer
 import java.io.Closeable
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -11,7 +13,10 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketAddress
+import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
 /**
@@ -32,6 +37,8 @@ class LanCarrier(
     private val linkOf: (address: String) -> Link?,
     /** Makes a UDP socket's packets leave by its link and not by the VPN. */
     private val pin: (socket: DatagramSocket, link: Link) -> Unit,
+    /** Past the minute the person has to answer the prompt. A test need not wait it out. */
+    private val pairingMs: Int = 90_000,
     /** Told why an address could not be held. */
     private val report: (String) -> Unit = {},
 ) : Closeable {
@@ -225,9 +232,14 @@ class LanCarrier(
             }
         }
 
-        /** Only a handshake opens a flow, so noise on the port costs nothing. */
+        /**
+         * Only what looks like WireGuard opens a flow, so noise on the port costs nothing. A
+         * PC that was connected before this stood here goes on with data, not a handshake.
+         * Relay has to hear it here at once: until then it answers from its own port, and an
+         * answer from there leads the PC back to where nothing it sends arrives.
+         */
         private fun openFlow(pc: SocketAddress, packet: ByteArray, length: Int): DatagramSocket? {
-            if (!isHandshake(packet, length) || flows.size >= MAX_FLOWS) return null
+            if (!(isHandshake(packet, length) || isData(packet, length)) || flows.size >= MAX_FLOWS) return null
             val address = (pc as InetSocketAddress).address
             if (flows.keys.count { (it as InetSocketAddress).address == address } >= MAX_FLOWS_PER_PC) return null
             val flow = try {
@@ -287,22 +299,59 @@ class LanCarrier(
         Socket().use { relay ->
             relay.connect(InetSocketAddress(LOOPBACK, doorPort), CONNECT_MS)
             relay.getOutputStream().write(token + pc.inetAddress.address)
-            pc.soTimeout = PAIRING_MS
-            relay.soTimeout = PAIRING_MS
+            pc.soTimeout = pairingMs
+            relay.soTimeout = pairingMs
+            val answered = AtomicLong(System.nanoTime())
             val answer = background("pairing answer") {
                 // Closing both is what ends the copy below, whichever side left first.
-                pc.use { relay.use { relay.getInputStream().copyTo(pc.getOutputStream()) } }
+                pc.use {
+                    relay.use {
+                        relay.getInputStream().carryTo(pc.getOutputStream()) { answered.set(System.nanoTime()) }
+                    }
+                }
             }
-            pc.getInputStream().copyTo(relay.getOutputStream())
+            val asking = pc.getInputStream()
+            while (true) {
+                try {
+                    asking.carryTo(relay.getOutputStream())
+                    break
+                } catch (e: SocketTimeoutException) {
+                    // A browser asks once and then only listens, for as long as the installer takes (ADR-0024).
+                    if (System.nanoTime() - answered.get() > TimeUnit.MILLISECONDS.toNanos(pairingMs.toLong())) throw e
+                }
+            }
             // The PC has finished asking, not necessarily listening.
             relay.shutdownOutput()
             answer.join()
         }
     }
 
+    private fun InputStream.carryTo(to: OutputStream, moved: () -> Unit = {}) {
+        val buffer = ByteArray(16 * 1024)
+        while (true) {
+            val count = read(buffer)
+            if (count < 0) return
+            to.write(buffer, 0, count)
+            moved()
+        }
+    }
+
     companion object {
         const val TUNNEL_PORT = 51822
         const val TOKEN_BYTES = 32
+
+        /**
+         * [first], or the next port nobody holds. Android hands this range out to any socket
+         * that asks for "some port", so another app can sit on [TUNNEL_PORT] for as long as
+         * it runs, and a helper that insisted on it would never start. The port is asked for
+         * on every address, so one held on any of them counts.
+         */
+        fun freeTunnelPort(first: Int = TUNNEL_PORT): Int =
+            (first until first + PORT_TRIES).firstOrNull { port ->
+                runCatching { DatagramSocket(port).close() }.isSuccess
+            } ?: first
+
+        private const val PORT_TRIES = 20
 
         private val LOOPBACK = PairingServer.LOOPBACK
 
@@ -317,9 +366,6 @@ class LanCarrier(
         private const val CONNECT_MS = 3_000
         private const val END_MS = 500L
 
-        /** Past the minute the person has to answer the prompt. */
-        private const val PAIRING_MS = 90_000
-
         /** A flow Relay has not answered is not a PC it knows. */
         private const val UNANSWERED_MS = 10_000
 
@@ -329,6 +375,11 @@ class LanCarrier(
         /** WireGuard's handshake initiation: type 1, three zero bytes, 148 in all. */
         internal fun isHandshake(packet: ByteArray, length: Int): Boolean =
             length == 148 && packet[0].toInt() == 1 &&
+                packet[1].toInt() == 0 && packet[2].toInt() == 0 && packet[3].toInt() == 0
+
+        /** WireGuard's data message: a header of 16 bytes, padded contents, a tag of 16. */
+        internal fun isData(packet: ByteArray, length: Int): Boolean =
+            length >= 32 && length % 16 == 0 && packet[0].toInt() == 4 &&
                 packet[1].toInt() == 0 && packet[2].toInt() == 0 && packet[3].toInt() == 0
 
         /** A socket that closed or went quiet is how every one of these ends. */

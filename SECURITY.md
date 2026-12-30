@@ -34,10 +34,9 @@ taps Allow, or if it was marked "Always allow", which it proves with a key it ho
 discarded when sharing stops.
 
 **Nothing left behind on Windows.** The adapter and the filters end with the tunnel
-process. There are two exceptions. "Keep kill switch across crashes", off by default, is meant
-to stay ([ADR-0016](docs/adr/0016-kill-switch-across-crashes.md)). And if the tunnel
-process is killed, routes for addresses you excluded from the tunnel can stay until the
-next restart.
+process, even when it is killed. There is one exception: "Keep kill switch across crashes",
+off by default, is meant to stay ([ADR-0016](docs/adr/0016-kill-switch-across-crashes.md)).
+While it is still in force Relay cannot be uninstalled, because nothing else would remove it.
 
 ## Threat model, stated honestly
 
@@ -60,7 +59,14 @@ next restart.
   Code signing is tracked in [`docs/release.md`](docs/release.md); until then,
   verify the checksums published with each release.
 - **The installer never asks for administrator rights.** Connecting does, once each
-  time, for the one process that makes the adapter and the filters.
+  time, for the one process that makes the adapter and the filters. **Ask for permission
+  only once** (off by default) leaves a Windows service that only your account can start,
+  running a copy only an administrator can change. While it is on, a program running as you
+  can start a Relay tunnel without a prompt, and so send this PC's traffic elsewhere or cut
+  its internet off. [ADR-0022](docs/adr/0022-permission-once.md) says what it can and cannot do.
+- **The phone can hand the Windows installer to a PC over plain HTTP** on the local network,
+  only while you share and have fetched it. The phone checks it against the release; the way
+  from the phone to the PC is not protected, so use your own hotspot or a Wi-Fi you trust.
 
 ## Supported versions
 
